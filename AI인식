@@ -1,0 +1,498 @@
+from ultralytics import YOLO # 객체판단 라이브러리
+import cv2 # 카메라 및 비디오 인식 라이브러리
+import serial # 시리얼 토신
+import time
+import numpy as np
+import keyboard # 키보드 동시에 입력에 필요한 라이브러리
+
+# -----------------------------
+# 시리얼 연결
+# -----------------------------
+ser = serial.Serial('COM4', 115200)
+time.sleep(2) # 아두이노가 기동할때까지의 여유시간을 위한 딜레이.
+
+# -----------------------------
+# YOLO 모델
+# -----------------------------
+model = YOLO("yolov8n.pt") # 가장 사용 용량이 작은 yolo모델
+
+# -----------------------------
+# 카메라
+# -----------------------------
+cap = cv2.VideoCapture(0) # 비디오 객체 생성
+
+FRAME_W = 640
+FRAME_H = 480
+
+#카메라 프레임 설정
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
+
+center_x = FRAME_W // 2
+center_y = FRAME_H // 2
+
+# -----------------------------
+# 패킷 정의
+# -----------------------------
+START_BYTE = 0xAA
+END_BYTE   = 0x55
+
+# -----------------------------
+# 모드 설정
+# -----------------------------
+MODE_MANUAL = 0
+MODE_AUTO   = 1
+
+# -----------------------------
+# 제어 변수
+# -----------------------------
+yaw_angle = 90
+pitch_angle = 90
+
+Kp = 0.05 # 비례 적분값
+
+# -----------------------------
+# 발사 변수
+# -----------------------------
+fire = 0
+
+# fire 신호 유지 프레임 수
+fire_frames = 0
+
+# 몇 프레임 동안 반복 전송할지
+FIRE_HOLD_FRAMES = 3
+
+auto_fire = False
+
+last_toggle_time = 0
+fire_interval = 1.0 # 격발 딜레이 1초
+
+manual_last_toggle = 0
+
+# -----------------------------
+# 최초 실행 모드
+# -----------------------------
+mode = "AUTO"
+
+# -----------------------------
+# 타겟 변수
+# -----------------------------
+target_id = None
+selected_box = None
+
+# -----------------------------
+# 스무딩 변수
+# -----------------------------
+smooth_cx = center_x
+smooth_cy = center_y
+
+# -----------------------------
+# 마우스 변수
+# -----------------------------
+click_x = None
+click_y = None
+mouse_clicked = False
+
+# -----------------------------
+# 마우스 콜백
+# -----------------------------
+def mouse_callback(event, x, y, flags, param): #def는 함수를 정의하는 명령어다.
+
+    global click_x, click_y, mouse_clicked
+
+    if event == cv2.EVENT_LBUTTONDOWN:
+
+        click_x = x
+        click_y = y
+
+        mouse_clicked = True
+
+cv2.namedWindow("Tracking") # tracking이라는 이름의 창을 띄운다.
+cv2.setMouseCallback("Tracking", mouse_callback)
+
+# -----------------------------
+# 메인 루프
+# -----------------------------
+while True:
+
+    ret, frame = cap.read() # 프레임 데이터가 있으면
+
+    if not ret: # 프레임 데ㅇ터가 없으면
+        break
+
+    # -----------------------------
+    # YOLO 추적
+    # -----------------------------
+    results = model.track( # yolo모델의 객체 추적 함수 실행
+        frame,
+        persist=True, # 이전 프레임의 추적 정보 유지
+        classes=[0], # 사람만을 추적
+        verbose=False # 콘솔 로그 off
+    )
+
+    selected_box = None
+
+    # -----------------------------
+    # 박스 처리
+    # -----------------------------
+    for result in results:
+
+        boxes = result.boxes # result의 여러 결과중 .boxes 정보만 가져온다.
+
+        for box in boxes:
+
+            if box.id is None: # 결과의 객체가 인식되지 않은경우
+                continue # 이어서 반복...
+
+            track_id = int(box.id[0]) # olo에서 box.id는 보통 배열 형태이다. 그 결과 배열에서 첫 번째 값을 꺼내라는것. 
+
+            x1, y1, x2, y2 = map(int, box.xyxy[0])
+
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+
+            # -----------------------------
+            # 클릭 선택
+            # -----------------------------
+            if mouse_clicked:
+
+                if x1 <= click_x <= x2 and y1 <= click_y <= y2:
+
+                    target_id = track_id # 
+
+                    print(f"타겟 선택 -> ID {target_id}")
+
+            # -----------------------------
+            # 타겟 매칭
+            # -----------------------------
+            if target_id is not None:
+
+                if track_id == target_id:
+
+                    selected_box = box
+
+            # -----------------------------
+            # UI
+            # -----------------------------
+            color = (0, 255, 0) # yolo에서 색상 순서는 B,G,R순이다. 
+            if target_id == track_id:
+                color = (0, 0, 255)
+
+            cv2.rectangle( # 객체에 사각 테두리 생성
+                frame,
+                (x1, y1),
+                (x2, y2),
+                color,
+                2
+            )
+
+            cv2.putText( # 프레임에 객체 ID 표기
+                frame,
+                f"ID {track_id}",
+                (x1, y1 - 10),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                color,
+                2
+            )
+
+            cv2.circle(frame, (cx, cy), 5, color, -1) # 타켓 중점에 원 생성
+
+    mouse_clicked = False
+
+    # -----------------------------
+    # 화면 중앙점
+    # -----------------------------
+    cv2.circle(
+        frame,
+        (center_x, center_y),
+        5,
+        (255, 0, 0),
+        -1
+    )
+
+    # -----------------------------
+    # AUTO TRACKING
+    # -----------------------------
+    if mode == "AUTO":
+
+        if selected_box is not None: # 선택된 박스가 있는 경우
+
+            x1, y1, x2, y2 = map(int, selected_box.xyxy[0])
+
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+
+            # -----------------------------
+            # 좌표 스무딩
+            # -----------------------------
+            smooth_cx = smooth_cx * 0.8 + cx * 0.2
+            smooth_cy = smooth_cy * 0.8 + cy * 0.2
+
+            error_x = smooth_cx - center_x # 타겟의 중심에서 전체 화면의 중심까지의 거리의 차
+            error_y = smooth_cy - center_y
+
+            # -----------------------------
+            # 데드존 # 일정 수준 이하의 픽셀 변화는 무시
+            # -----------------------------
+            if abs(error_x) < 25:
+                error_x = 0
+
+            if abs(error_y) < 25:
+                error_y = 0
+
+            # -----------------------------
+            # 비례 제어
+            # -----------------------------
+            dx = np.clip(-error_x * Kp, -2, 2)
+            dy = np.clip(-error_y * Kp, -2, 2)
+
+            yaw_angle += dx
+            pitch_angle += dy
+
+            yaw_angle = max(0, min(180, yaw_angle))
+            pitch_angle = max(0, min(180, pitch_angle))
+
+        else:
+
+            if target_id is not None:
+
+                print("타겟 소실")
+                print("AUTO FIRE OFF")
+
+            target_id = None
+            auto_fire = False
+
+    # -----------------------------
+    # AUTO FIRE
+    # -----------------------------
+    if mode == "AUTO" and auto_fire:
+
+        if target_id is None or selected_box is None:
+
+            auto_fire = False
+
+            print("AUTO FIRE OFF")
+
+        else:
+
+            now = time.time()
+
+            if now - last_toggle_time >= fire_interval:
+
+                # 발사 신호를 몇 프레임 유지
+                fire_frames = FIRE_HOLD_FRAMES
+
+                last_toggle_time = now
+
+                print("AUTO FIRE")
+
+    # -----------------------------
+    # MANUAL MODE(수동모드)
+    # -----------------------------
+    if mode == "MANUAL":
+
+        if keyboard.is_pressed('j'):
+            yaw_angle -= 3
+
+        if keyboard.is_pressed('l'):
+            yaw_angle += 3
+
+        if keyboard.is_pressed('i'):
+            pitch_angle -= 3
+
+        if keyboard.is_pressed('k'):
+            pitch_angle += 3
+
+        yaw_angle = max(0, min(180, yaw_angle))
+        pitch_angle = max(0, min(180, pitch_angle))
+
+        # -----------------------------
+        # MANUAL FIRE
+        # -----------------------------
+        if keyboard.is_pressed('f'):
+
+            now = time.time()
+
+            if now - manual_last_toggle >= fire_interval:
+
+                fire_frames = FIRE_HOLD_FRAMES
+
+                manual_last_toggle = now
+
+                print("MANUAL FIRE")
+
+    # -----------------------------
+    # fire 상태 결정
+    # -----------------------------
+    if fire_frames > 0: # 실시간 영상 처리 구조에서는 프레임 기반 제어가 안정적. 프레임 동안 누른다는 신호가 확실하게 전달됨으로.
+
+        fire = 1 # 단순히 fire = 1로 신호를 보내는건 한 프레임짜리 신호(약,0.03초) 통신 상황에 따라서 아두이노가 놓칠 가능성이 있다.
+
+        fire_frames -= 1
+
+    else:
+
+        fire = 0
+
+    # -----------------------------
+    # 패킷 데이터 생성
+    # -----------------------------
+    yaw_byte = int(yaw_angle)
+    pitch_byte = int(pitch_angle)
+
+    mode_byte = MODE_AUTO if mode == "AUTO" else MODE_MANUAL
+
+    fire_byte = fire
+
+    # -----------------------------
+    # 체크섬
+    # -----------------------------
+    checksum = (
+        yaw_byte +
+        pitch_byte +
+        mode_byte +
+        fire_byte
+    ) & 0xFF
+
+    # -----------------------------
+    # 바이너리 패킷 생성
+    # -----------------------------
+    packet = bytes([
+        START_BYTE,
+        yaw_byte,
+        pitch_byte,
+        mode_byte,
+        fire_byte,
+        checksum,
+        END_BYTE
+    ])
+
+    # -----------------------------
+    # 시리얼 전송
+    # -----------------------------
+    ser.write(packet)
+
+    # -----------------------------
+    # UI 출력
+    # -----------------------------
+    cv2.putText(
+        frame,
+        f"MODE: {mode}",
+        (20, 80),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (0, 255, 255),
+        2
+    )
+
+    cv2.putText(
+        frame,
+        f"YAW:{int(yaw_angle)} PITCH:{int(pitch_angle)}",
+        (20, 120),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (255, 255, 255),
+        2
+    )
+
+    cv2.putText(
+        frame,
+        f"FIRE:{fire}",
+        (20, 160),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (0, 0, 255),
+        2
+    )
+
+    cv2.imshow("Tracking", frame)
+
+    key = cv2.waitKey(1) # 1ms동안 대기, 그 동안 키보드 입력이 들어오면 감지 
+    # 반환값(key)는 눌린 키의 ASCII 코드 값(정수)
+    # -----------------------------
+    # ESC 종료
+    # -----------------------------
+    if key == 27:
+        break
+
+    # -----------------------------
+    # AUTO MODE
+    # -----------------------------
+    if key == ord('a'):
+
+        mode = "AUTO"
+
+        print("AUTO MODE")
+
+    # -----------------------------
+    # MANUAL MODE
+    # -----------------------------
+    if key == ord('m'):
+
+        mode = "MANUAL"
+
+        auto_fire = False
+
+        print("MANUAL MODE")
+
+    # -----------------------------
+    # 타겟 해제
+    # -----------------------------
+    if key == ord('c'):
+
+        target_id = None
+        selected_box = None
+
+        auto_fire = False
+
+        print("타겟 해제")
+
+    # -----------------------------
+    # AUTO FIRE ON
+    # -----------------------------
+    if key == ord('f'):
+
+        if mode == "AUTO":
+
+            if target_id is not None:
+
+                auto_fire = True
+
+                last_toggle_time = time.time()
+
+                print("AUTO FIRE ON")
+
+            else:
+
+                print("타겟 없음")
+
+    # -----------------------------
+    # FIRE OFF
+    # -----------------------------
+    if key == ord('s'):
+
+        auto_fire = False
+
+        fire_frames = 0
+
+        print("FIRE OFF")
+
+    # -----------------------------
+    # 서보 리셋
+    # -----------------------------
+    if key == ord('r'):
+
+        yaw_angle = 90
+        pitch_angle = 90
+
+        print("서보 리셋")
+
+# -----------------------------
+# 종료
+# -----------------------------
+cap.release()
+
+cv2.destroyAllWindows()
+
+ser.close()
